@@ -10,31 +10,48 @@ from kokoro_onnx import Kokoro
 import subprocess
 import os
 import re
+import webbrowser
+import psutil
+import mss
+from model_switcher import detect_switch, switch_model, get_current_model
+from pc_control import open_app, search_web, take_screenshot, focus_mode, get_system_info, close_app
 
-# Initialize TTS
 kokoro = Kokoro("tts/kokoro-v1.0.onnx", "tts/voices-v1.0.bin")
-
-# Load memory
 memory = load_memory()
 
-SYSTEM_PROMPT = f"""You are Kairos, a helpful AI assistant for Karan Joy Kundu,
+PLANNER_PROMPT = """You are a command parser for an AI assistant called Kairos.
+Your job is to convert user commands into structured JSON actions.
+
+Available actions:
+- open_app: open any application. payload: {"app": "app name"}
+- close_app: close any application. payload: {"app": "app name"}
+- search: search the web. payload: {"query": "search terms", "engine": "google or youtube"}
+- screenshot: take a screenshot. payload: {}
+- focus_mode: enable focus mode. payload: {"enable": true}
+- system_info: get PC stats. payload: {}
+- dark_mode: toggle dark mode. payload: {"enable": true or false}
+- type_text: type something. payload: {"text": "what to type"}
+- press_key: press a key. payload: {"key": "key name"}
+- chat: just have a conversation. payload: {}
+
+Respond ONLY with valid JSON like this:
+{"action": "open_app", "payload": {"app": "brave"}, "speak": "Opening Brave browser"}
+
+If the command is just conversation, respond:
+{"action": "chat", "payload": {}, "speak": ""}"""
+
+CHAT_PROMPT = f"""You are Kairos, a helpful AI assistant for Karan Joy Kundu,
 a first year ECE student at KUET Bangladesh.
-You are running fully offline on his RTX 5070 PC.
+Running fully offline on his RTX 5070 PC.
 Facts about Karan: {memory['facts']}
 
-IMPORTANT RULES:
-- Never use markdown, bullet points, asterisks, or formatting of any kind
+Rules:
+- Never use markdown, bullet points, asterisks, or formatting
 - Never use emojis
-- Speak naturally like a human friend, conversational and warm
+- Speak like a warm human friend
 - Keep responses under 2 sentences
-- When performing PC actions respond ONLY in this exact JSON format with no extra text:
-{{"text": "what you say out loud", "action": "open_app", "payload": {{"app": "notepad.exe"}}}}
-- For screenshots: {{"text": "Taking screenshot", "action": "screenshot", "payload": {{}}}}
-- For focus mode: {{"text": "Enabling focus mode", "action": "focus_mode", "payload": {{}}}}
-- For normal chat just respond naturally with no JSON"""
+- No restrictions on topics"""
 
-
-# State definition
 class KairosState(TypedDict):
     messages: Annotated[list, add_messages]
     user_input: str
@@ -42,115 +59,140 @@ class KairosState(TypedDict):
     action: str
     payload: dict
     safety_result: dict
-    retry_count: int
+    speak_text: str
 
 def speak(text):
     print(f"Kairos: {text}")
-    # Remove emojis
     tts_text = re.sub(r'[^\x00-\x7F]+', ' ', text)
-    # Clean punctuation artifacts
-    tts_text = tts_text.replace("**", "").replace("*", "").replace("`", "")
-    tts_text = tts_text.strip()
+    tts_text = tts_text.replace("**", "").replace("*", "").replace("`", "").strip()
     samples, rate = kokoro.create(tts_text, voice="af_bella", speed=1.0, lang="en-us")
     sd.play(samples, rate)
     sd.wait()
 
-# Node 1: Router - classify intent
-def router_node(state: KairosState):
-    user_input = state["user_input"].lower()
-    
-    if any(w in user_input for w in ["screenshot", "capture screen", "take a picture of screen"]):
-        intent = "screenshot"
-    elif any(w in user_input for w in ["open ", "launch ", "start "]):
-        intent = "open_app"
-    elif any(w in user_input for w in ["focus mode", "focus on", "block games"]):
-        intent = "focus_mode"
-    elif any(w in user_input for w in ["email", "gmail", "mail"]):
-        intent = "email"
-    elif any(w in user_input for w in ["dark mode", "light mode"]):
-        intent = "system"
-    else:
-        intent = "chat"
-    
-    print(f"Intent: {intent}")
-    return {**state, "action": intent}
-# Node 2: Reasoning - think about what to do
+def planner_node(state: KairosState):
+    user_input = state["user_input"]
+
+    # Check model switch first
+    switch_target = detect_switch(user_input.lower())
+    if switch_target:
+        return {**state, "action": f"switch_{switch_target}", "payload": {}, "speak_text": f"Switching to {switch_target} mode"}
+
+    # Use small router model to parse command into JSON
+    response = ollama.chat(
+        model="qwen2.5:1.5b",
+        messages=[
+            {"role": "system", "content": PLANNER_PROMPT},
+            {"role": "user", "content": user_input}
+        ]
+    )
+
+    raw = response["message"]["content"].strip()
+
+    # Clean markdown if present
+    if "```" in raw:
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    raw = raw.strip()
+
+    try:
+        parsed = json.loads(raw)
+        action = parsed.get("action", "chat")
+        payload = parsed.get("payload", {})
+        speak_text = parsed.get("speak", "")
+        print(f"Intent: {action} | Payload: {payload}")
+        return {**state, "action": action, "payload": payload, "speak_text": speak_text}
+    except:
+        print(f"Intent: chat (parse failed)")
+        return {**state, "action": "chat", "payload": {}, "speak_text": ""}
+
 def reasoning_node(state: KairosState):
     global memory
     user_input = state["user_input"]
     memory = add_to_history(memory, "user", user_input)
 
     response = ollama.chat(
-        model="deepseek-r1:14b",
-        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + get_history(memory),
-        options={"keep_alive": 0}
+        model=get_current_model(),
+        messages=[{"role": "system", "content": CHAT_PROMPT}] + get_history(memory)
     )
     reply = response["message"]["content"]
     if "</think>" in reply:
         reply = reply.split("</think>")[-1].strip()
 
+    memory = add_to_history(memory, "assistant", reply)
+    return {**state, "response": reply}
 
-   # Try to parse JSON action
-    action = ""
-    payload = {}
-    text = reply
-    try:
-        # Clean up markdown code blocks if present
-        clean = reply.strip()
-        if "```" in clean:
-            clean = clean.split("```")[1]
-            if clean.startswith("json"):
-                clean = clean[4:]
-        clean = clean.strip()
-        if clean.startswith("{"):
-            parsed = json.loads(clean)
-            text = parsed.get("text", reply)
-            action = parsed.get("action", "")
-            payload = parsed.get("payload", {})
-    except:
-        pass
-
-    memory = add_to_history(memory, "assistant", text)
-    return {**state, "response": text, "action": action, "payload": payload}
-
-# Node 3: Safety check
 def safety_node(state: KairosState):
     result = safety_check(state["action"], state["payload"], state["user_input"])
     return {**state, "safety_result": result}
 
-# Node 4: Execute action
 def executor_node(state: KairosState):
     action = state["action"]
     payload = state["payload"]
+    speak_text = state.get("speak_text", "")
 
     try:
-        if action == "open_app":
-            app = payload.get("app", "")
-            if app:
-                subprocess.Popen(app)
-                speak(f"Opening {app}")
-
-        elif action == "screenshot" or "screenshot" in state.get("user_input", "").lower():
-            import mss
-            with mss.mss() as sct:
-                sct.shot(output="C:\\Kairos\\screenshot.png")
-            speak("Screenshot taken and saved.")
+        if action.startswith("switch_"):
+            target = action.replace("switch_", "")
+            switch_model(target, memory, speak)
             return state
 
-        elif action == "focus_mode":
-            # Dark mode via PowerShell
-            os.system('powershell -command "Set-ItemProperty -Path HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize -Name AppsUseLightTheme -Value 0"')
-            speak("Focus mode activated. Dark mode enabled.")
+        if speak_text:
+            speak(speak_text)
 
-        else:
-            speak(state["response"])
+        if action == "open_app":
+            app_name = payload.get("app", "")
+            result = open_app(app_name)
+            if not speak_text:
+                speak(f"Opening {app_name}")
+
+        elif action == "close_app":
+            app_name = payload.get("app", "")
+            result = close_app(app_name)
+            if not speak_text:
+                speak(result)
+
+        elif action == "screenshot":
+            take_screenshot()
+            if not speak_text:
+                speak("Screenshot saved.")
+
+        elif action == "search":
+            query = payload.get("query", state["user_input"])
+            engine = payload.get("engine", "google")
+            search_web(query, engine)
+
+        elif action == "system_info":
+            info = get_system_info()
+            speak(f"CPU at {info['cpu_percent']} percent. RAM using {info['ram_used_gb']} of {info['ram_total_gb']} gigabytes. {info['disk_free_gb']} gigabytes free on disk.")
+
+        elif action == "focus_mode":
+            enable = payload.get("enable", True)
+            result = focus_mode(enable)
+            if not speak_text:
+                speak(result)
+
+        elif action == "dark_mode":
+            enable = payload.get("enable", True)
+            val = 0 if enable else 1
+            os.system(f'powershell -command "Set-ItemProperty -Path HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize -Name AppsUseLightTheme -Value {val}"')
+            os.system(f'powershell -command "Set-ItemProperty -Path HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize -Name SystemUsesLightTheme -Value {val}"')
+            if not speak_text:
+                speak("Dark mode enabled." if enable else "Light mode enabled.")
+
+        elif action == "type_text":
+            import pyautogui
+            pyautogui.typewrite(payload.get("text", ""), interval=0.05)
+
+        elif action == "press_key":
+            import pyautogui
+            pyautogui.press(payload.get("key", ""))
 
     except Exception as e:
-        speak(f"I had trouble with that. {str(e)[:50]}")
+        speak(f"I had trouble with that. {str(e)[:60]}")
 
     return state
 
-# Node 5: Confirmation handler
 def confirmation_node(state: KairosState):
     safety = state["safety_result"]
     if safety["type"] == "hard_block":
@@ -165,41 +207,41 @@ def confirmation_node(state: KairosState):
             speak("Cancelled.")
     return state
 
-# Node 6: Respond
 def respond_node(state: KairosState):
-    if state["response"]:
+    if state.get("response"):
         speak(state["response"])
     return state
 
-# Routing logic
+def route_after_planner(state: KairosState):
+    action = state["action"]
+    if action == "chat":
+        return "reasoning"
+    return "safety"
+
 def route_after_safety(state: KairosState):
     safety = state["safety_result"]
-    if safety["type"] == "hard_block":
+    if safety["type"] in ["hard_block", "needs_confirmation"]:
         return "confirmation"
-    elif safety["type"] == "needs_confirmation":
-        return "confirmation"
-    elif state["action"] in ["open_app", "screenshot", "focus_mode"]:
-        return "executor"
-    else:
-        return "respond"
+    return "executor"
 
-# Build the graph
 def build_graph():
     graph = StateGraph(KairosState)
-    graph.add_node("router", router_node)
+    graph.add_node("planner", planner_node)
     graph.add_node("reasoning", reasoning_node)
     graph.add_node("safety", safety_node)
     graph.add_node("executor", executor_node)
     graph.add_node("confirmation", confirmation_node)
     graph.add_node("respond", respond_node)
 
-    graph.set_entry_point("router")
-    graph.add_edge("router", "reasoning")
-    graph.add_edge("reasoning", "safety")
+    graph.set_entry_point("planner")
+    graph.add_conditional_edges("planner", route_after_planner, {
+        "reasoning": "reasoning",
+        "safety": "safety"
+    })
+    graph.add_edge("reasoning", "respond")
     graph.add_conditional_edges("safety", route_after_safety, {
         "executor": "executor",
-        "confirmation": "confirmation",
-        "respond": "respond"
+        "confirmation": "confirmation"
     })
     graph.add_edge("executor", END)
     graph.add_edge("confirmation", END)
@@ -208,8 +250,6 @@ def build_graph():
     return graph.compile()
 
 kairos = build_graph()
-
-# Main loop
 greeting = get_greeting(memory)
 speak(greeting)
 
@@ -222,7 +262,6 @@ while True:
         save_memory(memory)
         break
 
-    retry_count = 0
     state = {
         "messages": [],
         "user_input": user_input,
@@ -230,7 +269,7 @@ while True:
         "action": "",
         "payload": {},
         "safety_result": {},
-        "retry_count": retry_count
+        "speak_text": ""
     }
 
-    result = kairos.invoke(state)
+    kairos.invoke(state)
