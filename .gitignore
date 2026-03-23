@@ -1,0 +1,17 @@
+notepad .gitignore
+```
+
+Paste this:
+```
+venv/
+__pycache__/
+*.pyc
+kairos_memory.json
+action_log.json
+temp_audio.wav
+tts/
+wake_word/model/
+*.ppn
+.env
+kairos.db
+memory/chromadb/
