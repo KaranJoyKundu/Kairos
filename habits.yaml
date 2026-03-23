@@ -1,0 +1,72 @@
+coding_session:
+  description: Start a coding session
+  steps:
+  - action: open_app
+    name: open_vscode
+    payload:
+      app: vscode
+    speak: Opening VS Code
+  - action: open_app
+    name: open_terminal
+    payload:
+      app: terminal
+    speak: Opening terminal
+  - action: dark_mode
+    name: focus
+    payload:
+      enable: true
+  trigger_phrases:
+  - start coding
+  - coding session
+  - open my projects
+  - lets code
+focus_mode:
+  description: Enable focus mode
+  steps:
+  - action: dark_mode
+    name: dark_mode
+    payload:
+      enable: true
+  - action: focus_mode
+    name: block_games
+    payload:
+      enable: true
+  - action: search
+    name: music
+    payload:
+      engine: youtube
+      query: lofi study music
+    speak: Playing your focus playlist
+  trigger_phrases:
+  - focus mode
+  - i need to study
+  - study mode
+  - block distractions
+morning_routine:
+  description: Karans morning routine
+  last_executed: '2026-03-23T13:31:18.437968'
+  steps:
+  - action: speak
+    name: greeting
+    payload:
+      text: Starting your morning routine Karan.
+  - action: open_app
+    name: check_emails
+    payload:
+      app: brave
+    speak: Opening your emails
+  - action: speak
+    name: daily_briefing
+    payload:
+      text: Check your flagged emails and reply to anything urgent.
+  - action: focus_mode
+    name: focus_mode
+    payload:
+      enable: true
+    speak: Enabling focus mode for your study session
+  times_executed: 1
+  trigger_phrases:
+  - do what i usually do
+  - morning routine
+  - start my day
+  - do my routine

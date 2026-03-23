@@ -15,6 +15,8 @@ import psutil
 import mss
 from model_switcher import detect_switch, switch_model, get_current_model
 from pc_control import open_app, search_web, take_screenshot, focus_mode, get_system_info, close_app
+from habit_manager import detect_habit, execute_habit, learn_habit, load_habits, record_command, auto_learn_habits, teach_habit_from_conversation
+import sqlite3
 
 kokoro = Kokoro("tts/kokoro-v1.0.onnx", "tts/voices-v1.0.bin")
 memory = load_memory()
@@ -33,6 +35,8 @@ Available actions:
 - type_text: type something. payload: {"text": "what to type"}
 - press_key: press a key. payload: {"key": "key name"}
 - chat: just have a conversation. payload: {}
+- habit: execute a stored routine. payload: {"name": "habit name"}
+- learn_habit: learn a new routine. payload: {"name": "habit name"}
 
 Respond ONLY with valid JSON like this:
 {"action": "open_app", "payload": {"app": "brave"}, "speak": "Opening Brave browser"}
@@ -76,6 +80,12 @@ def planner_node(state: KairosState):
     switch_target = detect_switch(user_input.lower())
     if switch_target:
         return {**state, "action": f"switch_{switch_target}", "payload": {}, "speak_text": f"Switching to {switch_target} mode"}
+
+    # Check habits before sending to router
+    habit_name = detect_habit(user_input)
+    if habit_name:
+        print(f"Intent: habit | Habit: {habit_name}")
+        return {**state, "action": "habit", "payload": {"name": habit_name}, "speak_text": ""}
 
     # Use small router model to parse command into JSON
     response = ollama.chat(
@@ -131,6 +141,22 @@ def executor_node(state: KairosState):
     payload = state["payload"]
     speak_text = state.get("speak_text", "")
 
+    def run_action(act, pay):
+        if act == "open_app":
+            open_app(pay.get("app", ""))
+        elif act == "search":
+            search_web(pay.get("query", ""), pay.get("engine", "google"))
+        elif act == "focus_mode":
+            focus_mode(pay.get("enable", True))
+        elif act == "dark_mode":
+            val = 0 if pay.get("enable", True) else 1
+            os.system(f'powershell -command "Set-ItemProperty -Path HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize -Name AppsUseLightTheme -Value {val}"')
+            os.system(f'powershell -command "Set-ItemProperty -Path HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize -Name SystemUsesLightTheme -Value {val}"')
+        elif act == "screenshot":
+            take_screenshot()
+        elif act == "speak":
+            speak(pay.get("text", ""))
+
     try:
         if action.startswith("switch_"):
             target = action.replace("switch_", "")
@@ -140,7 +166,11 @@ def executor_node(state: KairosState):
         if speak_text:
             speak(speak_text)
 
-        if action == "open_app":
+        if action == "habit":
+            habit_name = payload.get("name", "")
+            execute_habit(habit_name, speak, run_action)
+
+        elif action == "open_app":
             app_name = payload.get("app", "")
             result = open_app(app_name)
             if not speak_text:
@@ -187,6 +217,10 @@ def executor_node(state: KairosState):
         elif action == "press_key":
             import pyautogui
             pyautogui.press(payload.get("key", ""))
+
+        else:
+            if not speak_text and state.get("response"):
+                speak(state["response"])
 
     except Exception as e:
         speak(f"I had trouble with that. {str(e)[:60]}")
@@ -271,5 +305,26 @@ while True:
         "safety_result": {},
         "speak_text": ""
     }
-
-    kairos.invoke(state)
+    
+    result = kairos.invoke(state)
+    
+    # Record command for pattern learning
+    final_action = result.get("action", "chat")
+    final_payload = result.get("payload", {})
+    if final_action not in ["chat", "habit"]:
+        record_command(user_input, final_action, final_payload)
+    
+    # Check for teaching phrases
+    teach_habit_from_conversation(user_input, speak)
+    
+    # Auto learn habits every 20 commands
+    conn = sqlite3.connect("C:\\Kairos\\kairos.db")
+    c = conn.cursor()
+    try:
+        c.execute("SELECT COUNT(*) FROM command_history")
+        count = c.fetchone()[0]
+        if count > 0 and count % 20 == 0:
+            auto_learn_habits(speak)
+    except:
+        pass
+    conn.close()
